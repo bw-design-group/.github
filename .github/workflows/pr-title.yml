@@ -1,18 +1,24 @@
-name: PR title
+name: Conventional Commits
 
-# Org ruleset workflow: every pull request title follows Conventional Commits,
-# <type>(<scope>)!: <description>, with the types in the commit message
-# standard. With squash merges the title becomes the commit, and changelog and
-# version tooling read it.
+# Org ruleset workflow: the pull request title and every commit in it follow
+# Conventional Commits, <type>(<scope>)!: <description>, with the types in the
+# commit message standard. The scope is optional here; a repository that needs
+# a scope from a fixed list keeps its own stricter check.
+#
+# The title becomes the commit message of a squash merge and the subject of a
+# merge commit. A merge commit also brings every commit in the branch onto the
+# base branch, so the commits are checked too, unless the repository has merge
+# commits turned off.
 #
 # The org ruleset "org-pr-title" runs this file in every repository. A ruleset
 # only starts it when a pull request is opened, pushed to or reopened, never
 # when its title is edited, so the check reads the current title from the API:
-# after fixing a title, re-run the failed job.
+# after fixing a title, re-run the failed job. Pushing reworded commits starts a
+# new run.
 #
-# Pull requests opened by apps and bots ([bot] authors) pass: their titles come
-# from tooling. Release pull requests from the project release flow
-# ("Release vX.Y.Z-rcN") and GitHub's own revert titles also pass.
+# These pass without a check: pull requests and commits by apps ([bot]
+# authors), Git's default "Merge branch ..." and "Revert ..." messages, and
+# release pull requests from the project release flow ("Release vX.Y.Z-rcN").
 
 on:
   pull_request:
@@ -21,42 +27,83 @@ permissions:
   pull-requests: read
 
 jobs:
-  title:
-    name: Conventional PR title
+  check:
+    name: Conventional title and commits
     runs-on: ubuntu-slim
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Check the current title
+      - name: Check the title and commits
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
-          if [[ "$AUTHOR" == *"[bot]" ]]; then
-            echo "Opened by $AUTHOR, an app. Its title isn't checked."
-            exit 0
-          fi
-          title=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)
           types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
           conventional="^(${types})(\([^()]+\))?!?: [^ ].*"
           release='^Release v[0-9]+\.[0-9]+\.[0-9]+'
-          revert='^Revert ".+"$'
-          if [[ "$title" =~ $conventional || "$title" =~ $release || "$title" =~ $revert ]]; then
-            echo "OK: $title"
+          git_default='^(Merge (branch|pull request|remote-tracking branch|tag) |Revert ")'
+          failed=0
+          {
+            echo "### Conventional Commits"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$AUTHOR" == *"[bot]" ]]; then
+            echo "Opened by $AUTHOR, an app. Not checked." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          {
-            echo "### PR title isn't a Conventional Commit"
-            echo
-            echo "Got: \`$title\`"
-            echo
-            echo "Use \`<type>(<scope>): <description>\`. The scope is optional, and \`!\` after the type or scope marks a breaking change."
-            echo "Types: ${types//|/, }"
-            echo
-            echo "Examples: \`feat(alarms): add a shelve button\`, \`fix: handle an empty batch list\`, \`docs: add the release steps\`"
-            echo
-            echo "Edit the title on the pull request, then re-run this job."
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error title=PR title::'$title' isn't a Conventional Commit. Use '<type>(<scope>): <description>' with one of: ${types//|/, }. Edit the title, then re-run this job."
-          exit 1
+
+          title=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)
+          if [[ "$title" =~ $conventional || "$title" =~ $release || "$title" =~ $git_default ]]; then
+            echo "Title OK: $title"
+          else
+            failed=1
+            echo "::error title=PR title::'$title' isn't a Conventional Commit. Edit the title, then re-run this job."
+            {
+              echo "**Title** \`$title\` isn't a Conventional Commit. Edit it on the pull request, then re-run this job."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Squash-only repositories keep only the title, so their commits don't matter.
+          merge_commits=$(gh api "repos/$REPO" --jq '.allow_merge_commit')
+          if [[ "$merge_commits" == "false" ]]; then
+            echo "Merge commits are off in this repository, so only the title is checked."
+          else
+            # Read into a variable first, so a failed API call fails the step.
+            commits=$(gh api --paginate "repos/$REPO/pulls/$NUMBER/commits?per_page=100" \
+              --jq '.[] | [.sha, (.author.login // ""), .commit.author.name, (.commit.message | split("\n")[0])] | @tsv')
+            bad=()
+            while IFS=$'\t' read -r sha login name subject; do
+              [[ -z "$sha" ]] && continue
+              [[ "$login" == *"[bot]" || "$name" == *"[bot]" ]] && continue
+              [[ "$subject" =~ $conventional || "$subject" =~ $git_default ]] && continue
+              bad+=("${sha:0:7} $subject")
+            done <<< "$commits"
+            if ((${#bad[@]})); then
+              failed=1
+              echo "::error title=Commit messages::${#bad[@]} commit(s) aren't Conventional Commits. See the job summary."
+              {
+                echo "**Commits** that aren't Conventional Commits:"
+                echo
+                for c in "${bad[@]}"; do echo "- \`$c\`"; done
+                echo
+                echo "Reword them with \`git rebase -i origin/<base branch>\` (mark each one \`reword\`), then \`git push --force-with-lease\`. The push starts a new run."
+                echo
+              } >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Commits OK."
+            fi
+          fi
+
+          if ((failed)); then
+            {
+              echo "Use \`<type>(<scope>): <description>\`. The scope is optional, and \`!\` after the type or scope marks a breaking change."
+              echo "Types: ${types//|/, }"
+              echo
+              echo "Examples: \`feat(alarms): add a shelve button\`, \`fix: handle an empty batch list\`, \`docs: add the release steps\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "All good." >> "$GITHUB_STEP_SUMMARY"
