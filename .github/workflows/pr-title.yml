@@ -1,0 +1,62 @@
+name: PR title
+
+# Org ruleset workflow: every pull request title follows Conventional Commits,
+# <type>(<scope>)!: <description>, with the types in the commit message
+# standard. With squash merges the title becomes the commit, and changelog and
+# version tooling read it.
+#
+# The org ruleset "org-pr-title" runs this file in every repository. A ruleset
+# only starts it when a pull request is opened, pushed to or reopened, never
+# when its title is edited, so the check reads the current title from the API:
+# after fixing a title, re-run the failed job.
+#
+# Pull requests opened by apps and bots ([bot] authors) pass: their titles come
+# from tooling. Release pull requests from the project release flow
+# ("Release vX.Y.Z-rcN") and GitHub's own revert titles also pass.
+
+on:
+  pull_request:
+
+permissions:
+  pull-requests: read
+
+jobs:
+  title:
+    name: Conventional PR title
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    steps:
+      - name: Check the current title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          if [[ "$AUTHOR" == *"[bot]" ]]; then
+            echo "Opened by $AUTHOR, an app. Its title isn't checked."
+            exit 0
+          fi
+          title=$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)
+          types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+          conventional="^(${types})(\([^()]+\))?!?: [^ ].*"
+          release='^Release v[0-9]+\.[0-9]+\.[0-9]+'
+          revert='^Revert ".+"$'
+          if [[ "$title" =~ $conventional || "$title" =~ $release || "$title" =~ $revert ]]; then
+            echo "OK: $title"
+            exit 0
+          fi
+          {
+            echo "### PR title isn't a Conventional Commit"
+            echo
+            echo "Got: \`$title\`"
+            echo
+            echo "Use \`<type>(<scope>): <description>\`. The scope is optional, and \`!\` after the type or scope marks a breaking change."
+            echo "Types: ${types//|/, }"
+            echo
+            echo "Examples: \`feat(alarms): add a shelve button\`, \`fix: handle an empty batch list\`, \`docs: add the release steps\`"
+            echo
+            echo "Edit the title on the pull request, then re-run this job."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error title=PR title::'$title' isn't a Conventional Commit. Use '<type>(<scope>): <description>' with one of: ${types//|/, }. Edit the title, then re-run this job."
+          exit 1
